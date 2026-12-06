@@ -24,7 +24,7 @@
 (require 'dbus)
 (require 'dired)
 (require 'mailcap)
-(require 'xdg)
+(require 'url-util)
 
 ;;; Variables
 ;;;; Keymaps
@@ -283,12 +283,18 @@ MINIBUFFER is the value of minibuffer frame paramter."
   (interactive)
   (throw 'exit "Error: File selection aborted."))
 
+(defun filechooser--file-uri (filename)
+  "Return the file URI for FILENAME with reserved characters escaped."
+  (concat "file://"
+          (url-hexify-string (expand-file-name filename)
+                             url-path-allowed-chars)))
+
 (defun filechooser--return-value (filenames &rest entries)
   "Construct return value list of FILENAMES and alist ENTRIES."
   `(,(if filenames 0 1)
     ,(if filenames
          `(:array
-           (:dict-entry "uris" (:variant (:array ,@(mapcar #'xdg-thumb-uri
+           (:dict-entry "uris" (:variant (:array ,@(mapcar #'filechooser--file-uri
                                                            (ensure-list filenames)))))
            ,@(mapcar (lambda (cell) `(:dict-entry ,(car cell) (:variant ,(cdr cell))))
                      entries))

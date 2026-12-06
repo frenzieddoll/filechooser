@@ -121,7 +121,15 @@ DIRECTORY is the value of the directory option."
     (let ((filechooser--filters (filechooser--filters nil)))
       (should-not (filechooser--active-filters)))))
 
-;;; Return values
+;;; URIs
+(ert-deftest filechooser-return-value-uris ()
+  "File names are returned as file URIs with special characters escaped."
+  (pcase-let ((`(,code (:array (:dict-entry "uris" (:variant (:array . ,uris)))))
+               (filechooser--return-value '("/tmp/日本 a.txt" "/tmp/b"))))
+    (should (eq code 0))
+    (should (equal uris
+                   '("file:///tmp/%E6%97%A5%E6%9C%AC%20a.txt" "file:///tmp/b")))))
+
 (ert-deftest filechooser-return-value-cancel ()
   "No file names means the request was cancelled."
   (should (equal (filechooser--return-value nil)
