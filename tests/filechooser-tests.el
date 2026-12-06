@@ -273,6 +273,8 @@ CHOOSER is used as `filechooser-choose-file'.  HANDLE is the request path."
         10 (lambda (&rest _)
              (filechooser-add-teardown-function
               (lambda () (push 'old-teardown order) (setq old-torn-down t)))
+             (should-not (filechooser-request-superseded
+                          filechooser-current-request))
              ;; A second request arrives while the first one is active.
              (setq inner-value
                    (filechooser-tests--open
@@ -283,6 +285,7 @@ CHOOSER is used as `filechooser-choose-file'.  HANDLE is the request path."
                                         '(10)))
                          "/tmp/new")))
              ;; Back in the old selection, which must now stop.
+             (should (filechooser-request-superseded filechooser-current-request))
              (filechooser--stop-innermost)
              (error "Not reached")))
        :type 'filechooser-superseded)

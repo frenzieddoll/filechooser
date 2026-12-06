@@ -296,6 +296,7 @@ one can always descend into directories, no files are hidden."
   (event nil :read-only t :documentation "The D-Bus event of the method call.")
   (replied nil :documentation "Non-nil once a reply has been sent.")
   (abort nil :documentation "Non-nil when the selection must stop.")
+  (superseded nil :documentation "Non-nil if cancelled by a newer request.")
   (teardown nil :documentation "Functions dismantling the user interface.")
   (close-object nil :documentation "The registered Request object.")
   (tag (make-symbol "filechooser-request") :read-only t
@@ -381,7 +382,8 @@ of it: the handler must return first so that its own reply is sent."
   "Cancel the requests being handled, as a newer request arrived."
   (dolist (request filechooser--requests)
     (unless (filechooser-request-abort request)
-      (setf (filechooser-request-abort request) t)
+      (setf (filechooser-request-abort request) t
+            (filechooser-request-superseded request) t)
       (filechooser--reply request (filechooser--return-value nil))
       (filechooser--teardown request))))
 
