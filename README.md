@@ -29,7 +29,7 @@ so that the frame filechooser uses appears above tiling windows.
 
 5. In my opinion minor compared to these is the fact the filechooser dialogues are not modal, i.e. you can still freely interact with the window that sent the file selection request.
 
-6. Although `OpenFile` and `SaveFile` methods have been tested by me, `SaveFiles` method is completely untested since I don't know a way to trigger it.
+6. Although `OpenFile` and `SaveFile` methods have been tested by me, `SaveFiles` method is only tested over D-Bus by `tests/dbus-integration.sh` since I don't know a way to trigger it from an application.
 
 ## Installation
 If despite these limitations you want to test the package you can use one of the following options:
@@ -119,10 +119,24 @@ The only builtin alternative to default values is `filechooser-with-dired`. You 
 ```emacs-lisp
 (setq filechooser-choose-files #'filechooser-with-dired)
 ```
-to change to a dired based selection for multiple files. In this mode the file chooser frame will have a dired buffer selected. To select files navigate to the desired directory. Mark the files to be selected and press `C-c C-c` to finish. `C-c C-k` aborts the selection process. Filters are available in this mode too and can be changed using `C-f`.
+to change to a dired based selection for multiple files. In this mode the file chooser frame will have a dired buffer selected. To select files navigate to the desired directory. Mark the files to be selected and press `C-c C-c` to finish; without marked files the file at point is chosen. `C-c C-k` aborts the selection process. Filters are available in this mode too and can be changed using `C-f`. These key bindings only apply to the Dired buffers taking part in the selection, whose header line shows them. `C-c C-s` pauses the selection, so that files can be marked for other Dired commands.
+
+Where the Dired buffers are displayed is controlled by `filechooser-dired-display-function`.
 
 ### Keybinds
 If you want to use some commands during file selection you can them on `filechooser-mininuffer-map`. For binding a command only during multiple file selection use `filechooser-multiple-selection-map`.
+
+### Requests
+Only one file selection is active at a time. When an application asks for files while a selection is in progress, the older request is cancelled and its selection dismantled.
+
+Functions in `filechooser-choose-file` and similar variables can look at the request being handled in `filechooser-current-request` (see `filechooser-request-app-id` and `filechooser-request-parent-window`) and register cleanup with `filechooser-add-teardown-function`.
+
+## Tests
+```sh
+emacs -Q --batch -L . -L tests -l filechooser-tests -f ert-run-tests-batch-and-exit
+tests/dbus-integration.sh        # replies over a private D-Bus session bus
+```
+Add `-L path/to/compat` if compat is not built in.
 
 ## Integration with other packages
 ### Vertico
