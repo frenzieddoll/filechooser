@@ -397,7 +397,8 @@ is bound to `result' in BODY."
     (filechooser-tests--with-dired-session dir
         (lambda (session)
           (with-current-buffer (filechooser-tests--browse-buffer session)
-            (should (eq (key-binding (kbd "C-f")) #'filechooser-toggle-filter))
+            (should (eq (key-binding (kbd "C-c C-f")) #'filechooser-toggle-filter))
+            (should (eq (key-binding (kbd "C-f")) #'forward-char))
             (should (eq (key-binding (kbd "C-c C-c")) #'filechooser-dired-confirm))
             (should (eq dired-marker-char filechooser-dired-marker)))
           (with-temp-buffer
@@ -551,6 +552,14 @@ is bound to `result' in BODY."
         (should (eq (filechooser-tests--code inner) 0))
         (should (equal (mapcar #'car filechooser-tests--replies) '(1)))
         (filechooser-tests--assert-clean)))))
+
+(ert-deftest filechooser-filter-key ()
+  "Filters are toggled with C-c C-f; C-f is left to `forward-char'."
+  (dolist (map (list filechooser-mininuffer-map
+                     filechooser-multiple-selection-map
+                     filechooser-dired-overriding-map))
+    (should (eq (keymap-lookup map "C-c C-f") #'filechooser-toggle-filter))
+    (should-not (keymap-lookup map "C-f"))))
 
 (provide 'filechooser-tests)
 ;;; filechooser-tests.el ends here

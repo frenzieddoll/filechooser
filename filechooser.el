@@ -35,11 +35,11 @@ It is active only in those buffers, see `filechooser-dired-session-mode'."
   "C-c C-k" #'filechooser-abort
   "C-c C-s" #'filechooser-dired-selection-mode
   "C-c C-u" #'filechooser-dired-clear-selection
-  "C-f" #'filechooser-toggle-filter
+  "C-c C-f" #'filechooser-toggle-filter
   "<remap> <abort-recursive-edit>" #'filechooser-abort)
 
 (defvar-keymap filechooser-mininuffer-map
-  "C-f" #'filechooser-toggle-filter
+  "C-c C-f" #'filechooser-toggle-filter
   "<remap> <keyboard-quit>" #'filechooser-abort
   "<remap> <abort-recursive-edit>" #'filechooser-abort
   "<remap> <abort-minibuffers>" #'filechooser-abort)

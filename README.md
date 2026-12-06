@@ -105,7 +105,7 @@ stdenv.mkDerivation {
 ## Usage
 Start an application that uses `xdg-desktop-portal`. An example which is my main use case is to launch `GTK_USE_PORTAL=1 firefox` and initiate a file selection dialogue. Unless you have changed the value of `filechooser-use-popup-frame, a minibuffer only Emacs frame will hopefully appear at this point. You can  select the file (or files depending on the request) by the same means you do usually in minibuffer.
 
-The only new feature is that you can use different filters to determine which files are presented for completion. Some of these filters are defined by the request, but you can also define your own in `filechooser-filters`. To toggle a filter use `C-f`, this will present all filters grouped according to whether they are active or inactive. Select one to toggle it. Only those files which pass through an active filter are presented for completion.
+The only new feature is that you can use different filters to determine which files are presented for completion. Some of these filters are defined by the request, but you can also define your own in `filechooser-filters`. To toggle a filter use `C-c C-f`, this will present all filters grouped according to whether they are active or inactive. Select one to toggle it. Only those files which pass through an active filter are presented for completion.
 
 If you are selecting multiple files `M-TAB` toggles selection of the current file without exiting the file selection dialogue. `RET` exits while toggling the selection of current file. If you want to exit with currently selected files without toggling the currently highlighted candidate use `M-RET`. `M-a` selects all of current candidates.
 
@@ -119,7 +119,7 @@ The only builtin alternative to default values is `filechooser-with-dired`. You 
 ```emacs-lisp
 (setq filechooser-choose-files #'filechooser-with-dired)
 ```
-to change to a dired based selection for multiple files. In this mode the file chooser frame will have a dired buffer selected. To select files navigate to the desired directory. Mark the files to be selected and press `C-c C-c` to finish; without marked files the file at point is chosen. `C-c C-k` aborts the selection process. Filters are available in this mode too and can be changed using `C-f`. These key bindings only apply to the Dired buffers taking part in the selection, whose header line shows them. `C-c C-s` pauses the selection, so that files can be marked for other Dired commands.
+to change to a dired based selection for multiple files. In this mode the file chooser frame will have a dired buffer selected. To select files navigate to the desired directory. Mark the files to be selected and press `C-c C-c` to finish; without marked files the file at point is chosen. `C-c C-k` aborts the selection process. Filters are available in this mode too and can be changed using `C-c C-f`. These key bindings only apply to the Dired buffers taking part in the selection, whose header line shows them. `C-c C-s` pauses the selection, so that files can be marked for other Dired commands.
 
 Where the Dired buffers are displayed is controlled by `filechooser-dired-display-function`.
 
