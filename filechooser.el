@@ -257,48 +257,233 @@ one can always descend into directories, no files are hidden."
           (throw 'match t)))))
    (t t)))
 
-;;; Utility definitions
-(defmacro filechooser--maybe-with-new-frame (minibuffer &rest body)
-  "Excute BODY in a new frame if `filechooser-use-popup-frame' is non-nil.
-MINIBUFFER is the value of minibuffer frame paramter."
-  (declare (indent 1))
-  (let ((framevar (make-symbol "frame")))
-    `(let ((minibuffer-completing-file-name ,(eq minibuffer 'only)))
-       (if filechooser-use-popup-frame
-           (let ((,framevar (make-frame '((name . ,(if (eq minibuffer 'only)
-                                                       "filechooser-miniframe"
-                                                     "filechooser-frame"))
-                                          (minibuffer . ,minibuffer))))
-                 (special-event-map filechooser--special-event-map))
-             (unwind-protect
-                 (with-demoted-errors "%S"
-                   (with-selected-frame ,framevar
-                     ,@body))
-               (delete-frame ,framevar 'force)))
-         (with-demoted-errors "%S"
-           ,@body)))))
+;;; Requests
+;; Each portal method call is handled by `filechooser--with-request'.  It
+;; guarantees that exactly one reply is sent for the call, whichever way
+;; the file selection ends, and that the state of the request is released.
+;;
+;; A request is answered in one of these ways:
+;; - The selection ends normally, by quitting or by an error.  The value is
+;;   returned to `dbus-handle-event', which sends the reply.
+;; - A newer request arrives while the selection is still running.  Only one
+;;   file selection is active at a time, so the older request is answered
+;;   at once with response 1 (cancelled) and its user interface is
+;;   dismantled.  Once the newer request is done the older one unwinds and
+;;   signals `filechooser-superseded', so that `dbus-handle-event' does not
+;;   reply a second time.
+;; - The portal calls Close on the request object.  The selection is
+;;   aborted and the request is answered with response 1.
+;; - Something unwinds the stack past the request, e.g. `top-level'.  The
+;;   reply is sent from the unwind forms.
 
-(defun filechooser-abort ()
-  "Abort the file selection."
-  (interactive)
-  (throw 'exit "Error: File selection aborted."))
+(define-error 'filechooser-superseded
+              "File selection was cancelled by a newer request")
+(add-to-list 'debug-ignored-errors 'filechooser-superseded)
 
-(defun filechooser--file-uri (filename)
-  "Return the file URI for FILENAME with reserved characters escaped."
-  (concat "file://"
-          (url-hexify-string (expand-file-name filename)
-                             url-path-allowed-chars)))
+(cl-defstruct (filechooser-request
+               (:constructor filechooser--request-make)
+               (:copier nil))
+  "State of a file selection requested through the portal."
+  (method nil :read-only t :documentation "The portal method name.")
+  (handle nil :read-only t :documentation "The object path of the request.")
+  (app-id nil :read-only t :documentation "The application id of the caller.")
+  (parent-window nil :read-only t
+                 :documentation "The parent window identifier of the caller.")
+  (event nil :read-only t :documentation "The D-Bus event of the method call.")
+  (replied nil :documentation "Non-nil once a reply has been sent.")
+  (abort nil :documentation "Non-nil when the selection must stop.")
+  (teardown nil :documentation "Functions dismantling the user interface.")
+  (close-object nil :documentation "The registered Request object.")
+  (tag (make-symbol "filechooser-request") :read-only t
+       :documentation "Catch tag used to stop the selection."))
 
-(defun filechooser--return-value (filenames &rest entries)
-  "Construct return value list of FILENAMES and alist ENTRIES."
-  `(,(if filenames 0 1)
+(defvar filechooser--requests nil
+  "Requests being handled, innermost first.")
+
+(defvar filechooser-current-request nil
+  "The `filechooser-request' being handled, or nil.
+It is bound while the functions in `filechooser-choose-file',
+`filechooser-choose-files' and `filechooser-choose-directory' run.")
+
+(defun filechooser--response (code &optional filenames entries)
+  "Return the reply with response CODE, FILENAMES and alist ENTRIES."
+  `((:uint32 ,code)
     ,(if filenames
          `(:array
            (:dict-entry "uris" (:variant (:array ,@(mapcar #'filechooser--file-uri
                                                            (ensure-list filenames)))))
            ,@(mapcar (lambda (cell) `(:dict-entry ,(car cell) (:variant ,(cdr cell))))
                      entries))
-       `(:array :signature "{sv}"))))
+       '(:array :signature "{sv}"))))
+
+(defun filechooser--return-value (filenames &rest entries)
+  "Construct return value list of FILENAMES and alist ENTRIES.
+The response is 0 (success) if there are FILENAMES, 1 (cancelled) otherwise."
+  (filechooser--response (if filenames 0 1) filenames entries))
+
+(defun filechooser-add-teardown-function (function)
+  "Call FUNCTION when the current file selection ends.
+FUNCTION is called without arguments, once, either when the selection
+ends or earlier when the request is cancelled from outside, e.g. by a
+newer request.  It should dismantle the user interface of the selection.
+Outside of a request FUNCTION is not recorded."
+  (when-let* ((request filechooser-current-request))
+    (push function (filechooser-request-teardown request))))
+
+(defun filechooser--teardown (request)
+  "Call the teardown functions of REQUEST, newest first.
+An error in one function does not prevent the others from running."
+  (while-let ((function (pop (filechooser-request-teardown request))))
+    (condition-case err
+        (funcall function)
+      (error (message "filechooser: Error during cleanup: %s"
+                      (error-message-string err))))))
+
+(defun filechooser--reply (request value)
+  "Send VALUE as the reply to REQUEST unless it was answered already."
+  (unless (filechooser-request-replied request)
+    (setf (filechooser-request-replied request) t)
+    (when-let* ((event (filechooser-request-event request)))
+      (condition-case err
+          (apply #'dbus-method-return-internal
+                 (dbus-event-bus-name event)
+                 (dbus-event-service-name event)
+                 (dbus-event-serial-number event)
+                 value)
+        (dbus-error (message "filechooser: Could not reply to %s: %s"
+                             (filechooser-request-method request)
+                             (error-message-string err)))))))
+
+(defun filechooser--request-stop (request)
+  "Stop the selection of REQUEST as soon as it is the innermost one."
+  (setf (filechooser-request-abort request) t)
+  (filechooser--schedule-stop))
+
+(defun filechooser--stop-innermost ()
+  "Leave the innermost request if it must stop."
+  (when-let* ((request (car filechooser--requests))
+              ((filechooser-request-abort request)))
+    (throw (filechooser-request-tag request) nil)))
+
+(defun filechooser--schedule-stop ()
+  "Stop the innermost request, if needed, once the command loop is idle.
+The request cannot be left directly from a D-Bus handler running inside
+of it: the handler must return first so that its own reply is sent."
+  (when (and filechooser--requests
+             (filechooser-request-abort (car filechooser--requests)))
+    (run-at-time 0 nil #'filechooser--stop-innermost)))
+
+(defun filechooser--supersede-requests ()
+  "Cancel the requests being handled, as a newer request arrived."
+  (dolist (request filechooser--requests)
+    (unless (filechooser-request-abort request)
+      (setf (filechooser-request-abort request) t)
+      (filechooser--reply request (filechooser--return-value nil))
+      (filechooser--teardown request))))
+
+(defun filechooser--register-close (request)
+  "Export the Request object of REQUEST so that the portal can close it."
+  (when-let* ((handle (filechooser-request-handle request))
+              ((string-prefix-p "/" handle))
+              (event (filechooser-request-event request)))
+    (condition-case err
+        (setf (filechooser-request-close-object request)
+              (dbus-register-method
+               (dbus-event-bus-name event) "org.gnu.Emacs.FileChooser" handle
+               "org.freedesktop.impl.portal.Request" "Close"
+               (lambda (&rest _)
+                 (filechooser--request-stop request)
+                 :ignore)
+               t))
+      (dbus-error (message "filechooser: Could not export %s: %s"
+                           handle (error-message-string err))))))
+
+(defun filechooser--unregister-close (request)
+  "Remove the Request object of REQUEST."
+  (when-let* ((object (filechooser-request-close-object request)))
+    (setf (filechooser-request-close-object request) nil)
+    (dbus-unregister-object object)))
+
+(defun filechooser--with-request (method args function)
+  "Handle the portal METHOD called with ARGS by calling FUNCTION.
+ARGS are the arguments of the method call: HANDLE, APP-ID,
+PARENT-WINDOW, TITLE and OPTIONS.  FUNCTION is called without arguments
+and should return the reply, see `filechooser--return-value'.  The
+value returned is the reply for `dbus-handle-event' to send."
+  (let* ((event (and (eq (car-safe last-input-event) 'dbus-event)
+                     last-input-event))
+         (request (filechooser--request-make
+                   :method method :handle (nth 0 args) :app-id (nth 1 args)
+                   :parent-window (nth 2 args) :event event))
+         (value nil)
+         (returned nil))
+    (filechooser--supersede-requests)
+    (push request filechooser--requests)
+    (unwind-protect
+        (progn
+          (filechooser--register-close request)
+          (setq value
+                (let ((filechooser-current-request request))
+                  (condition-case err
+                      (let ((result (catch (filechooser-request-tag request)
+                                      (list (funcall function)))))
+                        (if result
+                            (car result)
+                          (filechooser--return-value nil)))
+                    (quit (filechooser--return-value nil))
+                    (error
+                     (message "filechooser: %s" (error-message-string err))
+                     (filechooser--response 2)))))
+          (setq returned t))
+      (setq filechooser--requests (delq request filechooser--requests))
+      (filechooser--teardown request)
+      (filechooser--unregister-close request)
+      (unless returned
+        (filechooser--reply request (filechooser--return-value nil)))
+      (filechooser--schedule-stop))
+    (when (filechooser-request-replied request)
+      (signal 'filechooser-superseded nil))
+    (setf (filechooser-request-replied request) t)
+    value))
+
+;;; Utility definitions
+(defmacro filechooser--maybe-with-new-frame (minibuffer &rest body)
+  "Excute BODY in a new frame if `filechooser-use-popup-frame' is non-nil.
+MINIBUFFER is the value of minibuffer frame paramter."
+  (declare (indent 1))
+  (let ((framevar (make-symbol "frame")))
+    `(let ((minibuffer-completing-file-name ,(eq minibuffer 'only))
+           ;; The request can arrive while a minibuffer is active.
+           (enable-recursive-minibuffers t))
+       (if filechooser-use-popup-frame
+           (let ((,framevar (make-frame '((name . ,(if (eq minibuffer 'only)
+                                                       "filechooser-miniframe"
+                                                     "filechooser-frame"))
+                                          (minibuffer . ,minibuffer))))
+                 (special-event-map filechooser--special-event-map))
+             (filechooser-add-teardown-function
+              (lambda ()
+                (when (frame-live-p ,framevar)
+                  (make-frame-invisible ,framevar t))))
+             (unwind-protect
+                 (with-selected-frame ,framevar
+                   ,@body)
+               (when (frame-live-p ,framevar)
+                 (delete-frame ,framevar 'force))))
+         ,@body))))
+
+(defun filechooser-abort ()
+  "Abort the file selection."
+  (interactive)
+  (if filechooser-current-request
+      (throw (filechooser-request-tag filechooser-current-request) nil)
+    (throw 'exit "Error: File selection aborted.")))
+
+(defun filechooser--file-uri (filename)
+  "Return the file URI for FILENAME with reserved characters escaped."
+  (concat "file://"
+          (url-hexify-string (expand-file-name filename)
+                             url-path-allowed-chars)))
 
 ;;; Minibuffer based selection
 (defun filechooser--multiple-group-function (completion transform)
@@ -367,8 +552,6 @@ If MULTIPLE is non-nil `completing-read-multiple' is used."
          (filechooser--filters (filechooser--filters filters))
          (filechooser--active-filters (filechooser--active-filters)))
     (while (eq t result)
-      (when (minibufferp nil t)
-        (abort-minibuffers))
       (setq result (filechooser--read-file-name-1 prompt mustmatch dir default)))
     (when (equal result default)
       (setq result (expand-file-name default dir)))
@@ -423,8 +606,6 @@ files which satisfy one of the active filters from FILTERS or
 MAP contains additional key bindigs."
   (let ((result t))
     (while (eq t result)
-      (when (minibufferp nil t)
-        (abort-minibuffers))
       (setq result
             (catch 'continue
               (minibuffer-with-setup-hook
@@ -672,47 +853,56 @@ buffer.  FILTERS are used to restrict selection to a subset of files."
               ((not (string-empty-p dir))))
     (file-name-as-directory dir)))
 
-(defun filechooser-handle-open-file (_handle _app_id _parent title &rest opts)
-  "Handle OpenFile request with prompt TITLE and options OPTS."
+(defun filechooser-handle-open-file (handle app-id parent title &rest opts)
+  "Handle OpenFile request with prompt TITLE and options OPTS.
+HANDLE, APP-ID and PARENT are the other arguments of the method call."
   (setq opts (or (plist-get opts :array) (car opts)))
-  (let ((filters (filechooser--make-filters opts))
-        (dir (filechooser--option-directory opts "current_folder"))
-        (filechooser-select-directory
-         (and (filechooser--option opts "directory") t)))
-    (filechooser--return-value
-     (if (filechooser--option opts "multiple")
-         (progn
-           (setq filechooser-current-operation filechooser-choose-files)
-           (funcall filechooser-choose-files (format "%s: " title) dir filters))
-       (setq filechooser-current-operation filechooser-choose-file)
-       (funcall filechooser-choose-file (format "%s: " title) dir filters t)))))
+  (filechooser--with-request
+   "OpenFile" (list handle app-id parent title opts)
+   (lambda ()
+     (let ((filters (filechooser--make-filters opts))
+           (dir (filechooser--option-directory opts "current_folder"))
+           (filechooser-select-directory
+            (and (filechooser--option opts "directory") t)))
+       (filechooser--return-value
+        (if (filechooser--option opts "multiple")
+            (progn
+              (setq filechooser-current-operation filechooser-choose-files)
+              (funcall filechooser-choose-files (format "%s: " title) dir filters))
+          (setq filechooser-current-operation filechooser-choose-file)
+          (funcall filechooser-choose-file (format "%s: " title) dir filters t)))))))
 
-(defun filechooser-handle-save-file (_handle _app_id _parent title &rest opts)
-  "Handle SaveFile request with prompt TITLE and options OPTS."
+(defun filechooser-handle-save-file (handle app-id parent title &rest opts)
+  "Handle SaveFile request with prompt TITLE and options OPTS.
+HANDLE, APP-ID and PARENT are the other arguments of the method call."
   (setq opts (or (plist-get opts :array) (car opts)))
-  (setq filechooser-current-operation filechooser-choose-file)
-  (filechooser--return-value
-   (funcall
-    filechooser-choose-file
-    (format "%s: " title)
-    (file-name-as-directory
-     (dbus-byte-array-to-string
-      (butlast (caar (alist-get "current_folder" opts nil nil #'equal)))))
-    (filechooser--make-filters opts) nil
-    (caar (alist-get "current_name" opts nil nil #'equal)))))
+  (filechooser--with-request
+   "SaveFile" (list handle app-id parent title opts)
+   (lambda ()
+     (setq filechooser-current-operation filechooser-choose-file)
+     (filechooser--return-value
+      (funcall
+       filechooser-choose-file
+       (format "%s: " title)
+       (filechooser--option-directory opts "current_folder")
+       (filechooser--make-filters opts) nil
+       (filechooser--option opts "current_name"))))))
 
-(defun filechooser-handle-save-files (_handle _app_id _parent title &rest opts)
-  "Handle SaveFiles request with prompt TITLE and options OPTS."
+(defun filechooser-handle-save-files (handle app-id parent title &rest opts)
+  "Handle SaveFiles request with prompt TITLE and options OPTS.
+HANDLE, APP-ID and PARENT are the other arguments of the method call."
   (setq opts (or (plist-get opts :array) (car opts)))
-  (setq filechooser-current-operation filechooser-choose-directory)
-  (filechooser--return-value
-   (funcall
-    filechooser-choose-directory
-    (format "%s: " title)
-    (dbus-byte-array-to-string
-     (butlast (caar (alist-get "current_folder" opts nil nil #'equal))))
-    (mapcar (lambda (file) (dbus-byte-array-to-string (butlast file)))
-            (caar (alist-get "files" opts nil nil #'equal))))))
+  (filechooser--with-request
+   "SaveFiles" (list handle app-id parent title opts)
+   (lambda ()
+     (setq filechooser-current-operation filechooser-choose-directory)
+     (filechooser--return-value
+      (funcall
+       filechooser-choose-directory
+       (format "%s: " title)
+       (filechooser--option-directory opts "current_folder")
+       (mapcar (lambda (file) (dbus-byte-array-to-string (butlast file)))
+               (filechooser--option opts "files")))))))
 
 ;;; Starting Service
 ;;;###autoload
