@@ -29,8 +29,9 @@
 ;;; Variables
 ;;;; Keymaps
 (defvar-keymap filechooser-dired-overriding-map
-  :doc "Keymap used as `override-global-map' for Dired based file selection."
-  "C-c C-c" #'exit-recursive-edit
+  :doc "Keymap of the Dired buffers taking part in a file selection.
+It is active only in those buffers, see `filechooser-dired-session-mode'."
+  "C-c C-c" #'filechooser-dired-confirm
   "C-c C-k" #'filechooser-abort
   "C-c C-s" #'filechooser-dired-selection-mode
   "C-c C-u" #'filechooser-dired-clear-selection
@@ -134,8 +135,8 @@ It is bound around the functions in `filechooser-choose-file' and
 (defvar filechooser--filters nil)
 (defvar filechooser--active-filters nil)
 (defvar filechooser--multiple-selection nil)
-(defvar filechooser--dired-selection nil)
-(defvar filechooser--dired-buffers nil)
+(defvar filechooser--dired-session nil
+  "The Dired selection session in progress, or nil.")
 
 (defvar-keymap filechooser--special-event-map
   :parent special-event-map
@@ -189,8 +190,11 @@ With prefix ARG toggle multiple filters using `completing-read-multiple'."
       (setq filechooser--active-filters (filechooser--active-filters))
       (if (minibufferp)
           (throw 'continue t)
-        (dolist (buf filechooser--dired-buffers)
-          (with-current-buffer buf (jit-lock-refontify)))))))
+        (dolist (buf (and filechooser--dired-session
+                          (filechooser--dired-session-buffers
+                           filechooser--dired-session)))
+          (when (buffer-live-p buf)
+            (with-current-buffer buf (jit-lock-refontify))))))))
 
 (defun filechooser--mime-type-to-regexp (type)
   "Return a regexp matching file names whose MIME type matches TYPE.
@@ -472,13 +476,6 @@ MINIBUFFER is the value of minibuffer frame paramter."
                  (delete-frame ,framevar 'force))))
          ,@body))))
 
-(defun filechooser-abort ()
-  "Abort the file selection."
-  (interactive)
-  (if filechooser-current-request
-      (throw (filechooser-request-tag filechooser-current-request) nil)
-    (throw 'exit "Error: File selection aborted.")))
-
 (defun filechooser--file-uri (filename)
   "Return the file URI for FILENAME with reserved characters escaped."
   (concat "file://"
@@ -665,147 +662,384 @@ is used, othewise the selected frame is used.  PROMPT and DIR are as in
           (nreverse names))))))
 
 ;;; Dired based selection
+;; A Dired selection session is kept in a `filechooser--dired-session'.
+;; Its key bindings, marker character and filters only apply to the Dired
+;; buffers taking part in the session: the buffers visited in the window
+;; used for browsing and the buffer listing the selected files.  Nothing
+;; is changed globally, except for a hook noticing the buffers shown in the
+;; browsing window, which is removed when the last session ends.
+
+(cl-defstruct (filechooser--dired-session
+               (:constructor filechooser--dired-session-make)
+               (:copier nil))
+  "State of a Dired based file selection."
+  (selection (make-hash-table :test #'equal) :read-only t)
+  (tag (make-symbol "filechooser-dired") :read-only t)
+  prompt
+  selection-buffer
+  window
+  buffers
+  preexisting-buffers
+  window-configuration
+  timer
+  finished)
+
+(defvar filechooser--dired-sessions nil
+  "All Dired selection sessions in progress.")
+
+(defvar-local filechooser--dired-buffer-session nil
+  "The Dired selection session the current buffer takes part in.")
+
+(defvar-local filechooser--dired-saved-header nil
+  "Header line of the buffer before it took part in a selection session.")
+
+(defun filechooser--dired-session-active-p (session)
+  "Return non-nil if SESSION is in progress."
+  (and session (not (filechooser--dired-session-finished session))))
+
+(define-minor-mode filechooser-dired-session-mode
+  "Minor mode of the Dired buffers taking part in a file selection.
+It provides the key bindings of `filechooser-dired-overriding-map'.
+
+\\{filechooser-dired-overriding-map}"
+  :keymap filechooser-dired-overriding-map
+  :lighter " Select")
+
 (define-minor-mode filechooser-dired-selection-mode
   "Minor mode that is activated during Dired based file selection.
 It can be disabled to temporarily pause the selection and do other things
-without exiting file selection."
+without exiting file selection.  While it is disabled Dired marks files
+with the usual marker character and marked files are not selected."
   :global t
   :keymap nil
+  (dolist (session filechooser--dired-sessions)
+    (dolist (buf (filechooser--dired-session-buffers session))
+      (when (buffer-live-p buf)
+        (with-current-buffer buf
+          (filechooser--dired-set-marker-char))))))
+
+(defun filechooser--dired-set-marker-char ()
+  "Set `dired-marker-char' in the current session buffer."
   (if filechooser-dired-selection-mode
-      (progn
-        (put 'filechooser-dired-marker 'filechooser--original dired-marker-char)
-        (setq dired-marker-char filechooser-dired-marker))
-    (setq dired-marker-char
-          (or (get 'filechooser-dired-marker 'filechooser--original)
-              dired-marker-char))))
+      (setq-local dired-marker-char filechooser-dired-marker)
+    (kill-local-variable 'dired-marker-char)))
 
-(declare-function filechooser--adjust-selection-buffer nil)
-(declare-function filechooser--process-changed-marks nil)
-(declare-function filechooser-dired-clear-selection nil)
+(defun filechooser--dired-header-line (session)
+  "Return the header line for the buffers of SESSION."
+  (substitute-command-keys
+   (format "%s \\<filechooser-dired-overriding-map>\
+\\[filechooser-dired-confirm] confirm, \\[filechooser-abort] cancel, \
+\\[filechooser-toggle-filter] filters, \\[filechooser-dired-selection-mode] pause"
+           (string-trim-right
+            (or (filechooser--dired-session-prompt session) "Select files:")))))
 
-(let ((selection (make-hash-table :test #'equal))
-      timer)
+(defun filechooser--dired-adjust-selection-buffer (session)
+  "Show the files selected in SESSION in its selection buffer."
+  (setf (filechooser--dired-session-timer session) nil)
+  (when-let* ((buf (filechooser--dired-session-selection-buffer session))
+              ((buffer-live-p buf)))
+    (with-current-buffer buf
+      (setf (cdr dired-directory)
+            (hash-table-keys (filechooser--dired-session-selection session)))
+      (revert-buffer))))
 
-  (defun filechooser--adjust-selection-buffer ()
-    (when (buffer-live-p (cdr filechooser--dired-selection))
-      (with-current-buffer (cdr filechooser--dired-selection)
-        (setf (cdr dired-directory) (hash-table-keys selection))
-        (revert-buffer)))
-    (setq timer nil))
+(defun filechooser--dired-schedule-adjust (session)
+  "Update the selection buffer of SESSION after a short delay."
+  (unless (filechooser--dired-session-timer session)
+    (setf (filechooser--dired-session-timer session)
+          (run-with-timer filechooser-dired-selection-debounce nil
+                          #'filechooser--dired-adjust-selection-buffer
+                          session))))
 
-  (defun filechooser-dired-clear-selection (&optional beg end)
-    "Remove files from BEG to END from selection."
-    (interactive)
-    (with-current-buffer (cdr filechooser--dired-selection)
-      (let ((dired-marker-char (get 'filechooser-dired-marker 'filechooser--original))
-            (filechooser-dired-selection-mode nil))
-        (if (eq t end)
-            (dired-mark beg t)
-          (dired-mark-files-in-region (or beg (point-min)) (or end (point-max))))
-        (let ((files (delq nil (dired-map-over-marks
-                                (dired-get-filename nil t) nil))))
-          (dolist (buf filechooser--dired-buffers)
-            (when (buffer-live-p buf)
-              (with-current-buffer buf
-                (save-excursion
-                  (dolist (file files)
-                    (when (dired-goto-file file)
-                      (dired-unmark nil)))))))
+(defun filechooser--dired-current-session ()
+  "Return the session of the current buffer or the one in progress."
+  (or filechooser--dired-buffer-session filechooser--dired-session
+      (user-error "No Dired file selection in progress")))
+
+(defun filechooser--dired-unselect (session files)
+  "Remove FILES from the selection of SESSION and unmark them."
+  (dolist (buf (filechooser--dired-session-buffers session))
+    (when (buffer-live-p buf)
+      (with-current-buffer buf
+        (save-excursion
           (dolist (file files)
-            (remhash file selection)))))
-    (filechooser--adjust-selection-buffer))
+            (when (and (dired-goto-file file)
+                       (eq (char-after (pos-bol)) filechooser-dired-marker))
+              (let ((dired-marker-char filechooser-dired-marker))
+                (dired-unmark nil))))))))
+  (dolist (file files)
+    (remhash file (filechooser--dired-session-selection session)))
+  (filechooser--dired-adjust-selection-buffer session))
 
-  (defun filechooser--process-changed-marks (beg end _length)
-    "Deal with change in mark from BEG to END."
-    (when (and filechooser-dired-selection-mode
-               (derived-mode-p 'dired-mode)
-               (eq (1+ beg) end))
-      (save-excursion
-        (goto-char beg)
-        (cond
-         ((or (invisible-p (1- (pos-eol)))
-              (not (filechooser--filters-predicate
-                    (dired-get-filename 'no-dir t))))
-          (dired-unmark nil))
-         ((and (re-search-forward dired-re-mark end t)
-               (eq (preceding-char) dired-marker-char))
-          (puthash (dired-get-filename nil t) t selection))
-         ((and (re-search-forward dired-re-maybe-mark (1+ end) t))
-          (remhash (dired-get-filename nil t) selection)))
-        (unless timer
-          (setq timer (run-with-timer
-                       filechooser-dired-selection-debounce nil
-                       #'filechooser--adjust-selection-buffer)))))))
+(defun filechooser-dired-clear-selection (&optional beg end)
+  "Remove files from BEG to END in the selection buffer from the selection.
+Without BEG and END all the files are removed.  If END is t, BEG is the
+prefix argument of `dired-unmark'."
+  (interactive)
+  (let* ((session (filechooser--dired-current-session))
+         (buf (filechooser--dired-session-selection-buffer session))
+         (files nil))
+    (if (eq end t)
+        (when (buffer-live-p buf)
+          (with-current-buffer buf
+            (save-excursion
+              (dotimes (_ (prefix-numeric-value beg))
+                (when-let* ((file (dired-get-filename nil t)))
+                  (push file files))
+                (forward-line 1)))))
+      (setq files (if (or beg end)
+                      (when (buffer-live-p buf)
+                        (with-current-buffer buf
+                          (save-excursion
+                            (goto-char (or beg (point-min)))
+                            (let (acc)
+                              (while (< (point) (or end (point-max)))
+                                (when-let* ((file (dired-get-filename nil t)))
+                                  (push file acc))
+                                (forward-line 1))
+                              acc))))
+                    (hash-table-keys
+                     (filechooser--dired-session-selection session)))))
+    (filechooser--dired-unselect session files)))
 
 (defun filechooser-dired-deselect (arg &optional interactive)
   "Deselect the file at point in selection buffer.
 See `dired-mark' for ARG and INTERACTIVE."
   (interactive (list current-prefix-arg t))
-  (filechooser-dired-clear-selection arg interactive))
+  (ignore interactive)
+  (filechooser-dired-clear-selection arg t))
 
-(defun filechooser--dired-setup-buffer (_)
-  "Setup the current buffer for file selection."
-  (when (and (derived-mode-p 'dired-mode)
-             (not (memq (current-buffer)
-                        `(,(cdr filechooser--dired-selection)
-                          ,@filechooser--dired-buffers))))
+(defun filechooser--process-changed-marks (beg end _length)
+  "Deal with change in mark from BEG to END."
+  (when-let* ((session filechooser--dired-buffer-session)
+              ((filechooser--dired-session-active-p session))
+              (filechooser-dired-selection-mode)
+              ((derived-mode-p 'dired-mode))
+              ((eq (1+ beg) end))
+              (selection (filechooser--dired-session-selection session)))
+    (save-excursion
+      (goto-char beg)
+      (cond
+       ((not (eq beg (pos-bol))))
+       ((or (invisible-p (1- (pos-eol)))
+            (not (filechooser--filters-predicate
+                  (dired-get-filename 'no-dir t))))
+        (when (eq (char-after) filechooser-dired-marker)
+          (let ((dired-marker-char filechooser-dired-marker))
+            (dired-unmark nil))))
+       ((eq (char-after) filechooser-dired-marker)
+        (when-let* ((file (dired-get-filename nil t)))
+          (puthash file t selection)
+          (filechooser--dired-schedule-adjust session)))
+       ((eq (char-after) ?\s)
+        (when-let* ((file (dired-get-filename nil t)))
+          (remhash file selection)
+          (filechooser--dired-schedule-adjust session)))))))
+
+(defun filechooser--dired-enroll-buffer (session)
+  "Make the current Dired buffer take part in SESSION."
+  (unless (eq filechooser--dired-buffer-session session)
+    (setq filechooser--dired-buffer-session session)
+    (setq filechooser--dired-saved-header (list header-line-format))
+    (setq header-line-format (filechooser--dired-header-line session))
+    (filechooser--dired-set-marker-char)
+    (filechooser-dired-session-mode 1)
+    (add-hook 'after-change-functions #'filechooser--process-changed-marks nil t)
     (add-hook 'jit-lock-functions #'filechooser--dired-jit-filter 95 t)
     (jit-lock-mode t)
     (add-to-invisibility-spec 'filechooser-filter)
-    (cl-pushnew (current-buffer) filechooser--dired-buffers)))
+    (cl-pushnew (current-buffer) (filechooser--dired-session-buffers session))))
 
-(defun filechooser-dired (&optional dir filters)
+(defun filechooser--dired-withdraw-buffer (session)
+  "Undo `filechooser--dired-enroll-buffer' for SESSION in current buffer."
+  (when (eq filechooser--dired-buffer-session session)
+    (remove-hook 'after-change-functions #'filechooser--process-changed-marks t)
+    (when (derived-mode-p 'dired-mode)
+      (let ((inhibit-read-only t))
+        (save-excursion
+          (goto-char (point-min))
+          (while (re-search-forward
+                  (concat "^" (regexp-quote (char-to-string
+                                             filechooser-dired-marker)))
+                  nil t)
+            (let ((dired-marker-char filechooser-dired-marker))
+              (forward-line 0)
+              (dired-unmark nil))))))
+    (jit-lock-unregister #'filechooser--dired-jit-filter)
+    (remove-from-invisibility-spec 'filechooser-filter)
+    (filechooser-dired-session-mode -1)
+    (kill-local-variable 'dired-marker-char)
+    (when filechooser--dired-saved-header
+      (setq header-line-format (car filechooser--dired-saved-header)))
+    (kill-local-variable 'filechooser--dired-saved-header)
+    (kill-local-variable 'filechooser--dired-buffer-session)))
+
+(defun filechooser--dired-window-buffer-change (_frame)
+  "Enroll the Dired buffers shown in the browsing windows of sessions."
+  (dolist (session filechooser--dired-sessions)
+    (when-let* (((filechooser--dired-session-active-p session))
+                (window (filechooser--dired-session-window session))
+                ((window-live-p window))
+                (buf (window-buffer window)))
+      (with-current-buffer buf
+        (when (and (derived-mode-p 'dired-mode)
+                   (not (eq buf (filechooser--dired-session-selection-buffer
+                                 session))))
+          (filechooser--dired-enroll-buffer session))))))
+
+(defun filechooser-dired-display-default (dired-buffer selection-buffer)
+  "Display DIRED-BUFFER and SELECTION-BUFFER for a Dired file selection.
+SELECTION-BUFFER is shown in a side window on the left and DIRED-BUFFER
+in the selected window.  Return the window showing DIRED-BUFFER."
+  (display-buffer selection-buffer
+                  '(display-buffer-in-side-window
+                    (side . left) (window-width . 0.3)))
+  (when (window-parameter (selected-window) 'window-side)
+    (select-window (get-largest-window nil nil t)))
+  (pop-to-buffer-same-window dired-buffer)
+  (selected-window))
+
+(defcustom filechooser-dired-display-function #'filechooser-dired-display-default
+  "Function displaying the buffers of a Dired based file selection.
+It is called with the Dired buffer used for browsing and the buffer
+listing the selected files.  It should display both, select the window
+showing the Dired buffer and return that window.  The window
+configuration is restored when the selection ends."
+  :type 'function)
+
+(defun filechooser--dired-cleanup (session)
+  "End SESSION and undo all its changes.  Calling it again does nothing."
+  (unless (filechooser--dired-session-finished session)
+    (setf (filechooser--dired-session-finished session) t)
+    (setq filechooser--dired-sessions (delq session filechooser--dired-sessions))
+    (unless filechooser--dired-sessions
+      (remove-hook 'window-buffer-change-functions
+                   #'filechooser--dired-window-buffer-change)
+      (filechooser-dired-selection-mode -1))
+    (when-let* ((timer (filechooser--dired-session-timer session)))
+      (cancel-timer timer))
+    (let ((selection-buffer (filechooser--dired-session-selection-buffer session))
+          (preexisting (filechooser--dired-session-preexisting-buffers session)))
+      (when-let* ((config (filechooser--dired-session-window-configuration session))
+                  ((frame-live-p (window-configuration-frame config))))
+        (set-window-configuration config))
+      (dolist (buf (filechooser--dired-session-buffers session))
+        (when (buffer-live-p buf)
+          (with-current-buffer buf
+            (filechooser--dired-withdraw-buffer session))
+          ;; Kill the Dired buffers created for the selection only.
+          (unless (or (memq buf preexisting) (get-buffer-window buf t))
+            (kill-buffer buf))))
+      (when (buffer-live-p selection-buffer)
+        (with-current-buffer selection-buffer
+          (remove-hook 'kill-buffer-hook #'filechooser--dired-selection-killed t))
+        (let ((dir (car-safe (buffer-local-value 'dired-directory
+                                                 selection-buffer))))
+          (kill-buffer selection-buffer)
+          (when (and (stringp dir) (file-directory-p dir))
+            (delete-directory dir)))))
+    (setf (filechooser--dired-session-buffers session) nil
+          (filechooser--dired-session-selection-buffer session) nil
+          (filechooser--dired-session-window session) nil)))
+
+(defun filechooser--dired-selection-killed ()
+  "Cancel the selection whose selection buffer is being killed."
+  (when-let* ((session filechooser--dired-buffer-session)
+              ((filechooser--dired-session-active-p session)))
+    (setf (filechooser--dired-session-selection-buffer session) nil)
+    (run-at-time 0 nil #'filechooser--dired-stop session)))
+
+(defun filechooser--dired-stop (session)
+  "Leave SESSION if it is the session in progress."
+  (when (and (eq session filechooser--dired-session)
+             (filechooser--dired-session-active-p session))
+    (throw (filechooser--dired-session-tag session) nil)))
+
+(defun filechooser--dired-make-selection-buffer (session)
+  "Create the buffer listing the files selected in SESSION."
+  (let* ((dir (make-temp-file "filechooser-selection-" t))
+         (buf (dired-noselect (list dir))))
+    (with-current-buffer buf
+      (rename-buffer "*filechooser selection*" t)
+      (setq filechooser--dired-buffer-session session)
+      (setq mode-line-format " Selected files")
+      (setq header-line-format (filechooser--dired-header-line session))
+      (dired-hide-details-mode)
+      (add-hook 'jit-lock-functions #'filechooser--dired-jit-abbreviate 95 t)
+      (jit-lock-mode t)
+      (filechooser-dired-session-mode 1)
+      (use-local-map
+       (define-keymap :parent (current-local-map)
+         "<remap> <dired-unmark>" #'filechooser-dired-deselect
+         "<remap> <dired-unmark-all-marks>" #'filechooser-dired-clear-selection))
+      (add-hook 'kill-buffer-hook #'filechooser--dired-selection-killed nil t))
+    buf))
+
+(defun filechooser-dired-confirm ()
+  "Confirm the Dired file selection."
+  (interactive)
+  (let ((session (filechooser--dired-current-session)))
+    (unless (filechooser--dired-session-active-p session)
+      (user-error "This file selection has ended"))
+    (unless (eq session filechooser--dired-session)
+      (user-error "Another file selection is in progress"))
+    (throw (filechooser--dired-session-tag session) 'confirm)))
+
+(defun filechooser--dired-result (session)
+  "Return the files selected in SESSION.
+If no file is marked, the file at point in the browsing window is used, or
+the directory it shows when directories are requested."
+  (or (hash-table-keys (filechooser--dired-session-selection session))
+      (when-let* ((window (filechooser--dired-session-window session))
+                  ((window-live-p window)))
+        (with-current-buffer (window-buffer window)
+          (when (derived-mode-p 'dired-mode)
+            (save-excursion
+              (goto-char (window-point window))
+              (let ((file (dired-get-filename nil t)))
+                (cond
+                 ((and file (filechooser--filters-predicate
+                             (file-name-nondirectory file)))
+                  (list file))
+                 (filechooser-select-directory
+                  (list (directory-file-name (dired-current-directory))))))))))))
+
+(defun filechooser-dired (&optional dir filters prompt)
   "Select some files using Dired.
 Running this command pops a Dired for directory DIR, and enters a recursive
-editing session.  FILTERS are in the format of `filechooser-filters'."
-  (unless (and filechooser--dired-selection
-               (file-directory-p (car filechooser--dired-selection)))
-    (setq filechooser--dired-selection (list (make-temp-file "filechooser-selection-" t))))
-  (let* ((overriding-map `((t . ,filechooser-dired-overriding-map)))
+editing session.  FILTERS are in the format of `filechooser-filters'.
+PROMPT is shown in the header line.  Mark files with
+\\<dired-mode-map>\\[dired-mark] and confirm with \
+\\<filechooser-dired-overriding-map>\\[filechooser-dired-confirm]."
+  (let* ((session (filechooser--dired-session-make
+                   :prompt prompt
+                   :preexisting-buffers (buffer-list)
+                   :window-configuration (current-window-configuration)))
          (filechooser--filters (filechooser--filters filters))
          (filechooser--active-filters (filechooser--active-filters))
-         filechooser--dired-buffers)
-    (save-window-excursion
-      (unwind-protect
-          (progn
-            (pop-to-buffer
-             (setcdr filechooser--dired-selection
-                     (dired-noselect (list (car filechooser--dired-selection))))
-             '(display-buffer-in-side-window
-               (side . left) (window-width . 0.3)))
-            (filechooser-dired-selection-mode)
-            (filechooser-dired-clear-selection)
-            (redisplay)
-            (with-current-buffer (cdr filechooser--dired-selection)
-              (setq mode-line-format " Selected files")
-              (dired-hide-details-mode)
-              (add-hook 'jit-lock-functions #'filechooser--dired-jit-abbreviate 95 t)
-              (jit-lock-mode t)
-              (use-local-map
-               (define-keymap :parent (current-local-map)
-                 "<remap> <dired-unmark>" #'filechooser-dired-deselect
-                 "<remap> <dired-unmark-all-marks>" #'filechooser-dired-clear-selection)))
-            (push overriding-map emulation-mode-map-alists)
-            (add-hook 'window-buffer-change-functions #'filechooser--dired-setup-buffer)
-            (add-hook 'after-change-functions #'filechooser--process-changed-marks)
-            (other-window 1)
-            (dired (or dir default-directory))
-            (filechooser--dired-setup-buffer nil)
-            (unless (recursive-edit)
-              (filechooser--adjust-selection-buffer)
-              (with-current-buffer (cdr filechooser--dired-selection)
-                (cdr dired-directory))))
-        (cl-callf2 delq overriding-map emulation-mode-map-alists)
-        (filechooser-dired-clear-selection)
-        (filechooser-dired-selection-mode -1)
-        (remove-hook 'window-buffer-change-functions #'filechooser--dired-setup-buffer)
-        (remove-hook 'after-change-functions #'filechooser--process-changed-marks)
-        (kill-buffer (cdr filechooser--dired-selection))
-        (setcdr filechooser--dired-selection nil)
-        (dolist (buf filechooser--dired-buffers)
-          (with-current-buffer buf
-            (jit-lock-unregister #'filechooser--dired-jit-filter)
-            (remove-from-invisibility-spec 'filechooser-filter)))))))
+         (filechooser--dired-session session)
+         (cleanup (lambda () (filechooser--dired-cleanup session))))
+    (filechooser-add-teardown-function cleanup)
+    (unwind-protect
+        (progn
+          (push session filechooser--dired-sessions)
+          (filechooser-dired-selection-mode 1)
+          (add-hook 'window-buffer-change-functions
+                    #'filechooser--dired-window-buffer-change)
+          (setf (filechooser--dired-session-selection-buffer session)
+                (filechooser--dired-make-selection-buffer session))
+          (let ((window (funcall filechooser-dired-display-function
+                                 (dired-noselect (or dir default-directory))
+                                 (filechooser--dired-session-selection-buffer
+                                  session))))
+            (setf (filechooser--dired-session-window session) window)
+            (with-current-buffer (window-buffer window)
+              (filechooser--dired-enroll-buffer session)))
+          (when (eq 'confirm
+                    (catch (filechooser--dired-session-tag session)
+                      (recursive-edit)))
+            (filechooser--dired-result session)))
+      (funcall cleanup))))
 
 (defun filechooser--dired-jit-filter (beg end)
   "Hide files that don't match current filters from BEG to END."
@@ -835,12 +1069,25 @@ editing session.  FILTERS are in the format of `filechooser-filters'."
     (forward-line))
   `(jit-lock-bounds ,beg . ,end))
 
-(defun filechooser-with-dired (_prompt &optional dir filters)
+(defun filechooser-with-dired (prompt &optional dir filters)
   "Select some files using Dired.
 If `filechooser-use-popup-frame' is non-nil a new frame is used for selection,
-otherwise selected frame is used. DIR is the directory for initial Dired
-buffer.  FILTERS are used to restrict selection to a subset of files."
-  (filechooser--maybe-with-new-frame t (filechooser-dired dir filters)))
+otherwise selected frame is used.  PROMPT is shown in the header line.
+DIR is the directory for initial Dired buffer.  FILTERS are used to
+restrict selection to a subset of files."
+  (filechooser--maybe-with-new-frame t (filechooser-dired dir filters prompt)))
+
+;;; Aborting
+(defun filechooser-abort ()
+  "Abort the file selection."
+  (interactive)
+  (cond
+   (filechooser-current-request
+    (throw (filechooser-request-tag filechooser-current-request) nil))
+   ((and filechooser--dired-session
+         (not (filechooser--dired-session-finished filechooser--dired-session)))
+    (throw (filechooser--dired-session-tag filechooser--dired-session) nil))
+   (t (throw 'exit "Error: File selection aborted."))))
 
 ;;; Method handlers
 (defun filechooser--option (opts name)

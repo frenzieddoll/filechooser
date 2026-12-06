@@ -331,5 +331,221 @@ CHOOSER is used as `filechooser-choose-file'.  HANDLE is the request path."
     (should-not filechooser-tests--close-handlers)
     (should-not filechooser-tests--replies)))
 
+;;; Dired
+(defmacro filechooser-tests--with-dired-session (dir edit &rest body)
+  "Run a Dired selection of DIR where the recursive edit runs EDIT.
+EDIT is a function called with the session.  The value of the selection
+is bound to `result' in BODY."
+  (declare (indent 2))
+  `(let ((filechooser-filters nil)
+         (filechooser--dired-sessions nil)
+         (inhibit-message t)
+         (result nil))
+     (cl-letf (((symbol-function 'recursive-edit)
+                (lambda () (funcall ,edit filechooser--dired-session))))
+       (setq result (filechooser-dired ,dir nil "Pick: ")))
+     ,@body))
+
+(defun filechooser-tests--browse-buffer (session)
+  "Return the browsing Dired buffer of SESSION."
+  (window-buffer (filechooser--dired-session-window session)))
+
+(defun filechooser-tests--mark (session file)
+  "Mark FILE in the browsing buffer of SESSION, as `dired-mark' would."
+  (with-current-buffer (filechooser-tests--browse-buffer session)
+    (should (dired-goto-file file))
+    (dired-mark nil)))
+
+(defun filechooser-tests--assert-clean ()
+  "Check that no Dired selection state is left."
+  (should-not filechooser--dired-sessions)
+  (should-not filechooser-dired-selection-mode)
+  (should-not (memq #'filechooser--dired-window-buffer-change
+                    (default-value 'window-buffer-change-functions)))
+  (should-not (get-buffer "*filechooser selection*"))
+  (should (eq (default-value 'dired-marker-char) ?*))
+  (dolist (buf (buffer-list))
+    (with-current-buffer buf
+      (should-not filechooser-dired-session-mode)
+      (should-not filechooser--dired-buffer-session)
+      (should-not (local-variable-p 'dired-marker-char))))
+  (with-temp-buffer
+    (should (eq (key-binding (kbd "C-f")) #'forward-char))))
+
+(ert-deftest filechooser-dired-confirm-marked ()
+  "Marked files are returned on confirmation and the state is released."
+  (filechooser-tests--with-dir dir
+    (filechooser-tests--with-dired-session dir
+        (lambda (session)
+          (filechooser-tests--mark session (expand-file-name "a.el" dir))
+          (filechooser-tests--mark session (expand-file-name "日本語 ファイル.pdf" dir))
+          (filechooser-dired-confirm))
+      (should (equal (sort result #'string<)
+                     (sort (list (expand-file-name "a.el" dir)
+                                 (expand-file-name "日本語 ファイル.pdf" dir))
+                           #'string<)))
+      (filechooser-tests--assert-clean))))
+
+(ert-deftest filechooser-dired-keymap-scope ()
+  "Selection key bindings are limited to the buffers of the session."
+  (filechooser-tests--with-dir dir
+    (filechooser-tests--with-dired-session dir
+        (lambda (session)
+          (with-current-buffer (filechooser-tests--browse-buffer session)
+            (should (eq (key-binding (kbd "C-f")) #'filechooser-toggle-filter))
+            (should (eq (key-binding (kbd "C-c C-c")) #'filechooser-dired-confirm))
+            (should (eq dired-marker-char filechooser-dired-marker)))
+          (with-temp-buffer
+            (emacs-lisp-mode)
+            (should (eq (key-binding (kbd "C-f")) #'forward-char))
+            (should (eq (key-binding (kbd "C-c C-c")) nil)))
+          (should (eq (default-value 'dired-marker-char) ?*))
+          (filechooser-abort))
+      (should-not result)
+      (filechooser-tests--assert-clean))))
+
+(ert-deftest filechooser-dired-navigation-enrolls-buffers ()
+  "Dired buffers visited in the browsing window join the session."
+  (filechooser-tests--with-dir dir
+    (filechooser-tests--with-dired-session dir
+        (lambda (session)
+          (let ((window (filechooser--dired-session-window session)))
+            (set-window-buffer window (dired-noselect (expand-file-name "sub" dir)))
+            (filechooser--dired-window-buffer-change nil)
+            (with-current-buffer (window-buffer window)
+              (should filechooser-dired-session-mode)))
+          ;; A Dired buffer shown elsewhere does not.
+          (with-current-buffer (dired-noselect temporary-file-directory)
+            (filechooser--dired-window-buffer-change nil)
+            (should-not filechooser-dired-session-mode))
+          (filechooser-dired-confirm))
+      (should-not (get-file-buffer (expand-file-name "sub" dir)))
+      (filechooser-tests--assert-clean))))
+
+(ert-deftest filechooser-dired-no-mark-uses-file-at-point ()
+  "Without marks the file at point is selected."
+  (filechooser-tests--with-dir dir
+    (filechooser-tests--with-dired-session dir
+        (lambda (session)
+          (with-selected-window (filechooser--dired-session-window session)
+            (dired-goto-file (expand-file-name "b.txt" dir)))
+          (filechooser-dired-confirm))
+      (should (equal result (list (expand-file-name "b.txt" dir))))
+      (filechooser-tests--assert-clean))))
+
+(ert-deftest filechooser-dired-deselect ()
+  "Files can be removed from the selection."
+  (filechooser-tests--with-dir dir
+    (filechooser-tests--with-dired-session dir
+        (lambda (session)
+          (filechooser-tests--mark session (expand-file-name "a.el" dir))
+          (filechooser-tests--mark session (expand-file-name "b.txt" dir))
+          (filechooser--dired-adjust-selection-buffer session)
+          (with-current-buffer (filechooser--dired-session-selection-buffer session)
+            (dired-goto-file (expand-file-name "a.el" dir))
+            (filechooser-dired-deselect nil))
+          (with-current-buffer (filechooser-tests--browse-buffer session)
+            (dired-goto-file (expand-file-name "a.el" dir))
+            (should (eq (char-after (pos-bol)) ?\s)))
+          (filechooser-dired-confirm))
+      (should (equal result (list (expand-file-name "b.txt" dir))))
+      (filechooser-tests--assert-clean))))
+
+(ert-deftest filechooser-dired-killed-selection-buffer ()
+  "Killing the selection buffer cancels without touching a dead buffer."
+  (filechooser-tests--with-dir dir
+    (filechooser-tests--with-dired-session dir
+        (lambda (session)
+          (filechooser-tests--mark session (expand-file-name "a.el" dir))
+          (kill-buffer (filechooser--dired-session-selection-buffer session))
+          ;; The timer would run this from the command loop.
+          (filechooser--dired-stop session))
+      (should-not result)
+      (filechooser-tests--assert-clean))))
+
+(ert-deftest filechooser-dired-error-and-quit-cleanup ()
+  "Errors and quits during the selection release the state."
+  (filechooser-tests--with-dir dir
+    (should-error
+     (filechooser-tests--with-dired-session dir
+         (lambda (_) (error "Boom"))))
+    (filechooser-tests--assert-clean)
+    (should
+     (condition-case nil
+         (filechooser-tests--with-dired-session dir
+             (lambda (_) (signal 'quit nil)))
+       (quit t)))
+    (filechooser-tests--assert-clean)))
+
+(ert-deftest filechooser-dired-cleanup-idempotent ()
+  "Cleaning up a session twice is harmless."
+  (filechooser-tests--with-dir dir
+    (filechooser-tests--with-dired-session dir
+        (lambda (session)
+          (filechooser--dired-cleanup session)
+          (filechooser--dired-cleanup session)
+          (should-error (filechooser-dired-confirm) :type 'user-error)
+          (throw (filechooser--dired-session-tag session) nil))
+      (should-not result)
+      (filechooser-tests--assert-clean))))
+
+(ert-deftest filechooser-dired-keeps-preexisting-buffers ()
+  "A Dired buffer the user had open is restored, not killed."
+  (filechooser-tests--with-dir dir
+    (let ((buf (dired-noselect dir)))
+      (unwind-protect
+          (progn
+            (with-current-buffer buf
+              (dired-goto-file (expand-file-name "b.txt" dir))
+              (dired-mark nil))
+            (filechooser-tests--with-dired-session dir
+                (lambda (session)
+                  (should (eq (filechooser-tests--browse-buffer session) buf))
+                  (filechooser-tests--mark session (expand-file-name "a.el" dir))
+                  (filechooser-dired-confirm))
+              (should (equal result (list (expand-file-name "a.el" dir))))
+              (should (buffer-live-p buf))
+              (with-current-buffer buf
+                ;; The user's own mark stays, the selection mark is gone.
+                (dired-goto-file (expand-file-name "b.txt" dir))
+                (should (eq (char-after (pos-bol)) ?*))
+                (dired-goto-file (expand-file-name "a.el" dir))
+                (should (eq (char-after (pos-bol)) ?\s)))
+              (filechooser-tests--assert-clean)))
+        (kill-buffer buf)))))
+
+(ert-deftest filechooser-dired-superseded-by-new-request ()
+  "A new request dismantles the Dired selection of the active one."
+  (filechooser-tests--with-dir dir
+    (filechooser-tests--with-dbus
+      (let ((filechooser-filters nil)
+            (inhibit-message t)
+            (filechooser-choose-files
+             (lambda (prompt d f) (filechooser-with-dired prompt d f)))
+            inner)
+        (cl-letf (((symbol-function 'recursive-edit)
+                   (lambda ()
+                     (let ((session filechooser--dired-session))
+                       (setq inner
+                             (filechooser-tests--open
+                              2 (lambda (&rest _)
+                                  ;; The old selection is gone already.
+                                  (should (filechooser--dired-session-finished
+                                           session))
+                                  (should-not (get-buffer "*filechooser selection*"))
+                                  "/tmp/x")))
+                       (filechooser--stop-innermost)))))
+          (should-error
+           (let ((last-input-event (filechooser-tests--event 1)))
+             (filechooser-handle-open-file
+              "/org/freedesktop/portal/desktop/request/1_1/d" "app" "" "T"
+              `(("multiple" (t))
+                ("current_folder" (,(append (encode-coding-string dir 'utf-8)
+                                            '(0)))))))
+           :type 'filechooser-superseded))
+        (should (eq (filechooser-tests--code inner) 0))
+        (should (equal (mapcar #'car filechooser-tests--replies) '(1)))
+        (filechooser-tests--assert-clean)))))
+
 (provide 'filechooser-tests)
 ;;; filechooser-tests.el ends here
