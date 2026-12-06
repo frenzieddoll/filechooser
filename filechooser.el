@@ -19,9 +19,12 @@
 ;;
 ;;; Code:
 (require 'compat)
+(require 'cl-lib)
+(require 'seq)
 (require 'dbus)
-(require 'xdg)
 (require 'dired)
+(require 'mailcap)
+(require 'xdg)
 
 ;;; Variables
 ;;;; Keymaps
@@ -121,6 +124,12 @@ UI of choice: usually RET."
 (defvar filechooser-current-operation nil
   "When filechooser is active, this variable is set to the command being used.")
 
+(defvar filechooser-select-directory nil
+  "Non-nil while the current request asks for directories instead of files.
+It is bound around the functions in `filechooser-choose-file' and
+`filechooser-choose-files' when an OpenFile request sets the
+\"directory\" option.  Only directories are then offered for selection.")
+
 ;;;; Internal Variables
 (defvar filechooser--filters nil)
 (defvar filechooser--active-filters nil)
@@ -149,8 +158,10 @@ See Info node `(elisp) Programmed Completion' for CAND and TRANSFORM."
                       name)))
 
 (defun filechooser--filters (filters)
-  "Return FILTERS added to `filechooser-filters'."
-  (cl-delete-duplicates (append filechooser-filters filters)
+  "Return FILTERS added to `filechooser-filters'.
+The result is a fresh copy, so toggling filters during one request
+changes neither `filechooser-filters' nor the next request."
+  (cl-delete-duplicates (copy-tree (append filechooser-filters filters))
                         :test #'equal :key #'car))
 
 (defun filechooser--active-filters ()
@@ -181,37 +192,70 @@ With prefix ARG toggle multiple filters using `completing-read-multiple'."
         (dolist (buf filechooser--dired-buffers)
           (with-current-buffer buf (jit-lock-refontify)))))))
 
+(defun filechooser--mime-type-to-regexp (type)
+  "Return a regexp matching file names whose MIME type matches TYPE.
+TYPE can end in a wildcard, as in \"image/*\".  Return nil if no file
+extension is known for TYPE."
+  (mailcap-parse-mimetypes)
+  (let ((type-re (wildcard-to-regexp type))
+        exts)
+    (pcase-dolist (`(,ext . ,mime) mailcap-mime-extensions)
+      (when (and (stringp ext) (stringp mime) (string-match-p type-re mime))
+        (push (substring ext 1) exts)))
+    (when exts
+      (concat "\\." (regexp-opt (delete-dups exts)) "\\'"))))
+
+(defun filechooser--filter-to-regexp (cells)
+  "Convert CELLS of a portal filter to a regexp.
+Each cell is (0 GLOB) or (1 MIME-TYPE).  Patterns that cannot be
+converted are ignored.  If none can be converted the regexp matches every
+file, so that an unsupported filter never hides all the files."
+  (let ((regexps (delq nil (mapcar (pcase-lambda (`(,kind ,pattern))
+                                     (pcase kind
+                                       (0 (wildcard-to-regexp pattern))
+                                       (1 (filechooser--mime-type-to-regexp
+                                           pattern))))
+                                   cells))))
+    (if regexps (mapconcat #'identity regexps "\\|") "")))
+
 (defun filechooser--make-filters (opts)
-  "Convert globs filters in OPTS to regexps."
+  "Convert the glob and MIME type filters in OPTS to regexps."
   (let ((filters (caar (alist-get "filters" opts nil nil #'equal)))
         (current (caar (alist-get "current_filter" opts nil nil #'equal)))
-        (regex-filters)
-        (glob-to-regexp (lambda (cell)
-                          (if (eq  0 (car cell))
-                              (wildcard-to-regexp (nth 1 cell))
-                            ""))))
+        (regex-filters))
     (unless (alist-get (car current) filters nil nil #'equal)
       (when current (push current filters)))
-    (pcase-dolist (`(,name ,globs) filters)
-      (push (list name (mapconcat glob-to-regexp globs "\\|"))
+    (pcase-dolist (`(,name ,cells) filters)
+      (push (list name (filechooser--filter-to-regexp cells))
             regex-filters))
     (when (and current (not (caar (alist-get "directory" opts nil nil #'equal))))
       (cl-callf not (cdr (alist-get (car current) regex-filters nil nil #'equal))))
     (nreverse regex-filters)))
 
+(defun filechooser--file-filter-p (filter)
+  "Return non-nil if FILTER restricts files rather than only directories."
+  (not (eq filter #'filechooser-file-directory-p)))
+
 (defun filechooser--filters-predicate (name)
-  "Return non-nil if NAME matches an active filter."
-  (if filechooser--active-filters
-      (catch 'match
-        (dolist (filter filechooser--active-filters)
-          (when (cond
-                 ((stringp filter)
-                  (string-match filter name))
-                 ((functionp filter)
-                  (funcall filter name))
-                 ((error "Unknown filter %S" filter)))
-            (throw 'match t))))
-    t))
+  "Return non-nil if NAME should be offered for selection.
+When `filechooser-select-directory' is non-nil only directories are
+offered.  Otherwise NAME must match one of the active filters.  When
+the only active filter is the one for directories, which exists so that
+one can always descend into directories, no files are hidden."
+  (cond
+   (filechooser-select-directory
+    (filechooser-file-directory-p name))
+   ((seq-some #'filechooser--file-filter-p filechooser--active-filters)
+    (catch 'match
+      (dolist (filter filechooser--active-filters)
+        (when (cond
+               ((stringp filter)
+                (string-match filter name))
+               ((functionp filter)
+                (funcall filter name))
+               ((error "Unknown filter %S" filter)))
+          (throw 'match t)))))
+   (t t)))
 
 ;;; Utility definitions
 (defmacro filechooser--maybe-with-new-frame (minibuffer &rest body)
@@ -611,17 +655,31 @@ buffer.  FILTERS are used to restrict selection to a subset of files."
   (filechooser--maybe-with-new-frame t (filechooser-dired dir filters)))
 
 ;;; Method handlers
+(defun filechooser--option (opts name)
+  "Return the value of the option NAME in the options alist OPTS."
+  (caar (alist-get name opts nil nil #'equal)))
+
+(defun filechooser--option-directory (opts name)
+  "Return the directory in the byte array option NAME of OPTS, or nil."
+  (when-let* ((bytes (filechooser--option opts name))
+              (dir (dbus-byte-array-to-string (butlast bytes)))
+              ((not (string-empty-p dir))))
+    (file-name-as-directory dir)))
+
 (defun filechooser-handle-open-file (_handle _app_id _parent title &rest opts)
   "Handle OpenFile request with prompt TITLE and options OPTS."
   (setq opts (or (plist-get opts :array) (car opts)))
-  (let ((filters (filechooser--make-filters opts)))
+  (let ((filters (filechooser--make-filters opts))
+        (dir (filechooser--option-directory opts "current_folder"))
+        (filechooser-select-directory
+         (and (filechooser--option opts "directory") t)))
     (filechooser--return-value
-     (if (caar (alist-get "multiple" opts nil nil #'equal))
+     (if (filechooser--option opts "multiple")
          (progn
            (setq filechooser-current-operation filechooser-choose-files)
-           (funcall filechooser-choose-files (format "%s: " title) nil filters))
+           (funcall filechooser-choose-files (format "%s: " title) dir filters))
        (setq filechooser-current-operation filechooser-choose-file)
-       (funcall filechooser-choose-file (format "%s: " title) nil filters t)))))
+       (funcall filechooser-choose-file (format "%s: " title) dir filters t)))))
 
 (defun filechooser-handle-save-file (_handle _app_id _parent title &rest opts)
   "Handle SaveFile request with prompt TITLE and options OPTS."
