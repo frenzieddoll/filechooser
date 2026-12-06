@@ -124,16 +124,16 @@ DIRECTORY is the value of the directory option."
 ;;; URIs
 (ert-deftest filechooser-return-value-uris ()
   "File names are returned as file URIs with special characters escaped."
-  (pcase-let ((`(,code (:array (:dict-entry "uris" (:variant (:array . ,uris)))))
+  (pcase-let ((`(:uint32 ,code (:array (:dict-entry "uris" (:variant (:array . ,uris)))))
                (filechooser--return-value '("/tmp/日本 a.txt" "/tmp/b"))))
-    (should (equal code '(:uint32 0)))
+    (should (eq code 0))
     (should (equal uris
                    '("file:///tmp/%E6%97%A5%E6%9C%AC%20a.txt" "file:///tmp/b")))))
 
 (ert-deftest filechooser-return-value-cancel ()
   "No file names means the request was cancelled."
   (should (equal (filechooser--return-value nil)
-                 '((:uint32 1) (:array :signature "{sv}")))))
+                 '(:uint32 1 (:array :signature "{sv}")))))
 
 ;;; Requests
 (defvar filechooser-tests--replies nil
@@ -181,7 +181,8 @@ CHOOSER is used as `filechooser-choose-file'.  HANDLE is the request path."
 
 (defun filechooser-tests--code (value)
   "Return the response code in the reply VALUE."
-  (cadr (car value)))
+  (should (eq (car value) :uint32))
+  (cadr value))
 
 (ert-deftest filechooser-request-success ()
   "A successful selection returns response 0 and releases the request."
@@ -260,7 +261,8 @@ CHOOSER is used as `filechooser-choose-file'.  HANDLE is the request path."
     (catch 'outside
       (filechooser-tests--open 6 (lambda (&rest _) (throw 'outside nil))))
     (should (equal (mapcar #'car filechooser-tests--replies) '(6)))
-    (should (equal (cadr (car filechooser-tests--replies)) '(:uint32 1)))
+    (should (equal (seq-take (cdr (car filechooser-tests--replies)) 2)
+                   '(:uint32 1)))
     (should-not filechooser--requests)
     (should-not filechooser-tests--close-handlers)))
 

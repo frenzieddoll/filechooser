@@ -311,8 +311,9 @@ It is bound while the functions in `filechooser-choose-file',
 `filechooser-choose-files' and `filechooser-choose-directory' run.")
 
 (defun filechooser--response (code &optional filenames entries)
-  "Return the reply with response CODE, FILENAMES and alist ENTRIES."
-  `((:uint32 ,code)
+  "Return the reply with response CODE, FILENAMES and alist ENTRIES.
+It is the list of the arguments of the reply, of D-Bus type (ua{sv})."
+  `(:uint32 ,code
     ,(if filenames
          `(:array
            (:dict-entry "uris" (:variant (:array ,@(mapcar #'filechooser--file-uri
