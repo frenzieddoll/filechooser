@@ -651,17 +651,18 @@ If `filechooser-use-popup-frame' is non-nil a new minibuffer only popup frame
 is used, othewise the selected frame is used.  PROMPT and DIR are as in
 `read-directory-name'."
   (filechooser--maybe-with-new-frame only
-    (when-let* ((save-dir (read-directory-name prompt dir))
-                (names nil))
+    (when-let* ((save-dir (read-directory-name prompt dir)))
       (make-directory save-dir t)
-      (catch 'abort
-        (dolist (file files)
-          (push (if (file-exists-p (expand-file-name file save-dir))
-                    (or (filechooser--handle-exisiting-file file save-dir)
-                        (throw 'abort nil))
-                  (expand-file-name file save-dir))
-                names))
-        names))))
+      (let (names)
+        (catch 'abort
+          (dolist (file files)
+            (let ((name (expand-file-name file save-dir)))
+              (push (if (file-exists-p name)
+                        (or (filechooser--handle-exisiting-file name save-dir)
+                            (throw 'abort nil))
+                      name)
+                    names)))
+          (nreverse names))))))
 
 ;;; Dired based selection
 (define-minor-mode filechooser-dired-selection-mode
